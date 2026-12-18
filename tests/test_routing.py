@@ -11,7 +11,7 @@ from aiogram.types import CallbackQuery, Chat, Message, Update, User
 
 from database import close_db, init_db, queries
 from handlers import setup_routers
-from keyboards.callbacks import EdCb
+from keyboards.callbacks import AccCb, EdCb
 
 ADMIN, USER, GROUP = 111, 222, -1001
 
@@ -22,6 +22,7 @@ class FakeSession(BaseSession):
     def __init__(self):
         super().__init__()
         self.calls: list[tuple[str, dict]] = []
+        self.fail_ephemeral = False     # имитация Telegram, который не принимает эфемерные сообщения
 
     async def close(self):
         pass
@@ -32,6 +33,11 @@ class FakeSession(BaseSession):
     async def make_request(self, bot, method: TelegramMethod, timeout=None):
         data = method.model_dump(exclude_none=True)
         self.calls.append((method.__api_method__, data))
+        if self.fail_ephemeral and "ephemeral_message_parameters" in data:
+            from aiogram.exceptions import TelegramBadRequest
+            raise TelegramBadRequest(method=method, message="Bad Request: ephemeral messages are not supported")
+        if method.__api_method__ == "getMe":
+            return User(id=1, is_bot=True, first_name="bot", username="edu_test_bot")
         returns = getattr(method, "__returns__", None)
         if returns is Message or "Message" in str(returns):
             chat = Chat(id=data.get("chat_id", 0), type="private")
@@ -171,6 +177,7 @@ def test_group_name_from_non_admin_is_ignored(env):
 
 
 def test_every_editor_button_is_handled(env):
+    from database.access_queries import Member as _Member
     from keyboards import admin as kbs
 
     markups = [
@@ -182,15 +189,23 @@ def test_every_editor_button_is_handled(env):
         *[kbs.bclear_confirm_kb(d, s) for d in (-1, 3) for s in (1, 2)],
         *[kbs.day_kb(d, h) for d in range(7) for h in (True, False)],
         *[kbs.day_prompt_kb(d) for d in range(7)], *[kbs.dclear_confirm_kb(d) for d in range(7)],
+        kbs.access_kb(True, True), kbs.access_kb(False, False), kbs.access_prompt_kb(),
+        kbs.members_kb([_Member(1, "Иван", "ivan", True, True), _Member(2, "", None, True, False)], 1, 3, "n",
+                       {"a": 3, "n": 2, "p": 1}),
     ]
     unhandled = []
     for markup in markups:
         for row in markup.inline_keyboard:
             for button in row:
-                EdCb.unpack(button.callback_data)   # the format is valid and fits into 64 bytes
+                (AccCb if button.callback_data.startswith("acc:") else EdCb).unpack(button.callback_data)  # the format is valid and fits into 64 bytes
                 assert len(button.callback_data.encode()) <= 64
                 if not env(_callback(ADMIN, ADMIN, button.callback_data, "private")):
                     unhandled.append((button.text, button.callback_data))
+    from utils import access      # кнопки доступа меняют базу: возвращаем всё как было
+    env.run(access.set_enabled(False))
+    env.run(access.set_ghost(True))
+    env.run(access.set_message(None))
+    env.run(access.revoke([1, 2]))
     assert not unhandled
 
 
@@ -240,3 +255,242 @@ def test_other_chats_get_no_reactions(env, monkeypatch):
 def test_reactions_can_be_disabled(env, monkeypatch):
     _no_random(monkeypatch, chance=1.0, enabled=False)
     assert env(_message(GROUP, USER, "спасибо", "supergroup")) == []
+
+
+# ---------------------------------------------------------------- доступ по пропускам
+from handlers import access_gate  # noqa: E402
+from utils import access  # noqa: E402
+
+
+@pytest.fixture
+def gate(env):
+    """Режим по пропускам включён; после теста - выключен и чисто."""
+    async def reset(enabled: bool):
+        await access.set_enabled(enabled)
+        await access.set_message(None)
+        await access.set_ghost(True)
+        await access.revoke([USER, 333, 555, 777])
+        access_gate._last_notice.clear()
+    env.run(reset(True))
+    env.session.fail_ephemeral = False
+    yield env
+    env.run(reset(False))
+    env.session.fail_ephemeral = False
+
+
+def _calls(env, name):
+    return [d for n, d in env.session.calls if n == name]
+
+
+def test_mode_off_everyone_works_and_people_are_remembered(env):
+    from database import access_queries
+    assert env(_message(GROUP, 424242, "/help", "supergroup")) == ["sendMessage"]
+    members = env.run(access_queries.list_members())
+    assert 424242 in {m.user_id for m in members}
+
+
+def test_no_pass_gets_ephemeral_notice_and_no_answer(gate):
+    assert [n for n in gate(_message(GROUP, USER, "/help", "supergroup")) if n != "getMe"] == ["sendMessage"]
+    sent = gate.session.calls[-1][1]
+    assert sent["ephemeral_message_parameters"]["receiver_user_id"] == USER
+    assert sent["text"] == access.DEFAULT_MESSAGE and sent["chat_id"] == GROUP
+    assert "/bells" not in sent["text"]
+
+
+def test_notice_is_not_repeated_within_cooldown(gate):
+    assert gate(_message(GROUP, USER, "/week", "supergroup")) == ["sendMessage"]
+    assert gate(_message(GROUP, USER, "/today", "supergroup")) == []
+
+
+def test_pass_holder_and_admin_work_normally(gate):
+    gate.run(access.grant([USER], ADMIN))
+    gate.run(access.set_ghost(False))       # призрачные ответы проверяются отдельно ниже
+    assert gate(_message(GROUP, USER, "/help", "supergroup")) == ["sendMessage"]
+    assert "ephemeral_message_parameters" not in gate.session.calls[0][1]
+    assert "/bells" in gate.session.calls[0][1]["text"]
+    assert gate(_message(GROUP, ADMIN, "/help", "supergroup")) == ["sendMessage"]
+    assert "/bells" in gate.session.calls[0][1]["text"]
+
+
+def test_revoked_pass_stops_working(gate):
+    gate.run(access.grant([USER], ADMIN))
+    assert "/bells" in (gate(_message(GROUP, USER, "/help", "supergroup")) and gate.session.calls[0][1]["text"])
+    gate.run(access.revoke([USER]))
+    gate(_message(GROUP, USER, "/help", "supergroup"))
+    assert gate.session.calls[0][1]["text"] == access.DEFAULT_MESSAGE
+
+
+def test_plain_chatter_without_pass_is_ignored_silently(gate):
+    assert gate(_message(GROUP, USER, "всем привет, как дела", "supergroup")) == []
+
+
+def test_command_for_another_bot_is_not_answered(gate):
+    assert gate(_message(GROUP, USER, "/help@some_other_bot", "supergroup")) == []
+
+
+def test_addressing_the_bot_by_name_gets_notice(gate, monkeypatch):
+    from config import config
+    monkeypatch.setattr(access_gate, "is_direct", lambda *a, **k: True)
+    object.__setattr__(config, "ai_api_key", "key")
+    try:
+        assert gate(_message(GROUP, USER, "Бананыч, привет", "supergroup")) == ["sendMessage"]
+    finally:
+        object.__setattr__(config, "ai_api_key", "")
+
+
+def test_button_without_pass_is_answered_with_ephemeral_notice(gate):
+    names = gate(_callback(GROUP, USER, "sch:p:upper", "supergroup"))
+    assert names == ["sendMessage", "answerCallbackQuery"]
+    assert gate.session.calls[0][1]["ephemeral_message_parameters"]["receiver_user_id"] == USER
+
+
+def test_fallback_to_plain_reply_when_ephemeral_is_rejected(gate):
+    gate.session.fail_ephemeral = True
+    gate(_message(GROUP, USER, "/help", "supergroup"))
+    last = gate.session.calls[-1][1]
+    assert "ephemeral_message_parameters" not in last and last["text"] == access.DEFAULT_MESSAGE
+    assert last["reply_parameters"]["message_id"] == 10
+
+
+def test_button_fallback_shows_alert_when_ephemeral_is_rejected(gate):
+    gate.session.fail_ephemeral = True
+    gate(_callback(GROUP, USER, "sch:p:upper", "supergroup"))
+    name, data = gate.session.calls[-1]
+    assert name == "answerCallbackQuery" and data["show_alert"] and data["text"].startswith("Доступ к боту")
+
+
+def test_notice_sent_to_the_right_person_with_custom_text(gate):
+    gate.run(access.set_message("Платите <b>25 ₽</b>"))
+    gate(_message(GROUP, 333, "/bells", "supergroup"))
+    assert gate.session.calls[0][1]["text"] == "Платите <b>25 ₽</b>"
+    assert gate.session.calls[0][1]["ephemeral_message_parameters"]["receiver_user_id"] == 333
+
+
+def test_other_chats_are_not_affected_by_the_mode(gate):
+    assert gate(_message(-999, USER, "/bells", "supergroup")) == []
+    assert gate(_message(USER, USER, "/bells", "private")) == []
+
+
+def test_ai_memory_users_are_seeded_into_known_users(env):
+    from database import access_queries, init_db
+    from database.ai_queries import add_message
+    env.run(add_message(GROUP, 888001, "user", "Старожил", "привет", keep=10, ttl_hours=6))
+    env.run(init_db())
+    assert 888001 in {m.user_id for m in env.run(access_queries.list_members())}
+
+
+def test_parse_ids():
+    assert access.parse_ids("123, 456\n789;123 abc -5 0") == ([123, 456, 789], ["abc", "-5", "0"])
+    assert access.parse_ids("") == ([], [])
+
+
+# --- админка
+def _texts(env):
+    return " ".join(d.get("text", "") for n, d in env.session.calls if n in ("sendMessage", "editMessageText"))
+
+
+def test_admin_menu_has_access_button_and_panel_toggles_mode(env):
+    env(_message(ADMIN, ADMIN, "/start", "private"))
+    markup = env.session.calls[0][1]["reply_markup"]["inline_keyboard"]
+    assert any("Доступ по пропускам" in b["text"] for row in markup for b in row)
+    env(_callback(ADMIN, ADMIN, AccCb(action="menu").pack(), "private"))
+    assert "выключен" in _texts(env) and access.DEFAULT_MESSAGE.split(".")[0][:20] in _texts(env)
+    env(_callback(ADMIN, ADMIN, AccCb(action="on").pack(), "private"))
+    assert env.run(access.get_state(force=True)).enabled
+    assert "включён" in _texts(env)
+    env(_callback(ADMIN, ADMIN, AccCb(action="off").pack(), "private"))
+    assert not env.run(access.get_state(force=True)).enabled
+
+
+def test_non_admin_cannot_use_access_panel(env):
+    assert env(_callback(USER, USER, AccCb(action="on").pack(), "private")) == []
+    assert not env.run(access.get_state(force=True)).enabled
+
+
+def test_admin_grants_known_user_with_buttons(gate):
+    gate(_message(GROUP, 333, "/help", "supergroup"))                  # 333 попал в базу
+    gate(_callback(ADMIN, ADMIN, AccCb(action="list").pack(), "private"))
+    buttons = [b for row in _calls(gate, "editMessageText")[0]["reply_markup"]["inline_keyboard"] for b in row]
+    target = next(b for b in buttons if b["text"].startswith("⛔") and b["callback_data"].startswith("acc:tg:333:"))
+    gate(_callback(ADMIN, ADMIN, target["callback_data"], "private"))
+    assert 333 in gate.run(access.get_state(force=True)).passes
+    gate(_callback(ADMIN, ADMIN, target["callback_data"], "private"))   # повторное нажатие - отзыв
+    assert 333 not in gate.run(access.get_state(force=True)).passes
+
+
+def test_admin_grants_unknown_user_by_id(gate):
+    gate(_callback(ADMIN, ADMIN, AccCb(action="idadd").pack(), "private"))
+    gate(_message(ADMIN, ADMIN, "555, 777 мусор", "private"))
+    passes = gate.run(access.get_state(force=True)).passes
+    assert {555, 777} <= passes
+    assert "Не распознано" in _texts(gate)
+    gate(_message(GROUP, 555, "/help", "supergroup"))                   # человек сразу проходит
+    assert "/bells" in gate.session.calls[0][1]["text"]
+
+
+def test_admin_id_input_without_numbers_keeps_waiting(gate):
+    gate(_callback(ADMIN, ADMIN, AccCb(action="idadd").pack(), "private"))
+    gate(_message(ADMIN, ADMIN, "не число", "private"))
+    assert "Не нашёл" in _texts(gate)
+    gate(_message(ADMIN, ADMIN, "555", "private"))
+    assert 555 in gate.run(access.get_state(force=True)).passes
+
+
+def test_admin_edits_and_resets_denial_text(gate):
+    gate(_callback(ADMIN, ADMIN, AccCb(action="msgedit").pack(), "private"))
+    gate(_message(ADMIN, ADMIN, "Подписка 25 рублей", "private"))
+    state = gate.run(access.get_state(force=True))
+    assert state.message_html == "Подписка 25 рублей" and state.custom_message
+    gate(_message(GROUP, USER, "/help", "supergroup"))
+    assert gate.session.calls[0][1]["text"] == "Подписка 25 рублей"
+    gate(_callback(ADMIN, ADMIN, AccCb(action="msgreset").pack(), "private"))
+    assert gate.run(access.get_state(force=True)).message_html == access.DEFAULT_MESSAGE
+
+
+# --- призрачные ответы всем с пропуском
+def _ghost_receivers(env):
+    return sorted(d["ephemeral_message_parameters"]["receiver_user_id"]
+                  for n, d in env.session.calls if "ephemeral_message_parameters" in d)
+
+
+def test_command_answer_goes_ghost_to_every_pass_holder(gate):
+    gate.run(access.grant([USER, 333], ADMIN))
+    gate(_message(GROUP, USER, "/help", "supergroup"))
+    assert _ghost_receivers(gate) == sorted([USER, 333, ADMIN])      # держатели пропуска + админ
+    assert all("ephemeral_message_parameters" in d for n, d in gate.session.calls if n == "sendMessage")
+    assert "/bells" in gate.session.calls[0][1]["text"]
+
+
+def test_schedule_answer_goes_ghost_too(gate):
+    gate.run(access.grant([USER], ADMIN))
+    for command in ("/bells", "/today", "/week"):
+        gate(_message(GROUP, USER, command, "supergroup"))
+        assert _ghost_receivers(gate) == sorted([USER, ADMIN]), command
+        assert not [d for n, d in gate.session.calls if "ephemeral_message_parameters" not in d and n.startswith("send")]
+
+
+def test_ghost_switch_off_answers_publicly(gate):
+    gate.run(access.grant([USER], ADMIN))
+    gate.run(access.set_ghost(False))
+    assert gate(_message(GROUP, USER, "/help", "supergroup")) == ["sendMessage"]
+    assert "ephemeral_message_parameters" not in gate.session.calls[0][1]
+
+
+def test_ghost_is_not_used_when_mode_is_off(env):
+    assert env(_message(GROUP, USER, "/help", "supergroup")) == ["sendMessage"]
+    assert "ephemeral_message_parameters" not in env.session.calls[0][1]
+
+
+def test_ghost_failure_tells_the_requester(gate):
+    gate.run(access.grant([USER], ADMIN))
+    gate.session.fail_ephemeral = True
+    gate(_message(GROUP, USER, "/help", "supergroup"))
+    last = gate.session.calls[-1][1]
+    assert "ephemeral_message_parameters" not in last and "призрачным" in last["text"]
+
+
+def test_admin_can_toggle_ghost_replies(gate):
+    gate(_callback(ADMIN, ADMIN, AccCb(action="ghost").pack(), "private"))
+    assert not gate.run(access.get_state(force=True)).ghost
+    gate(_callback(ADMIN, ADMIN, AccCb(action="ghost").pack(), "private"))
+    assert gate.run(access.get_state(force=True)).ghost

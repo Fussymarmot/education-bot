@@ -18,3 +18,11 @@ class EdCb(CallbackData, prefix="sce"):
 class ReplCb(CallbackData, prefix="shr"):
     action: str
     group: str = ""
+
+
+class AccCb(CallbackData, prefix="acc"):
+    """Доступ по пропускам (админ). flt: a=все, n=без пропуска, p=с пропуском."""
+    action: str
+    user_id: int = 0
+    page: int = 0
+    flt: str = "a"

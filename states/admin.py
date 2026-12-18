@@ -8,3 +8,5 @@ class Editor(StatesGroup):
     bells = State()   # full bell list of one shift
     day = State()     # schedule of one day
     repl_group = State()   # group name for replacements
+    access_ids = State()    # id людей, которым выдают пропуск
+    access_text = State()   # текст отказа для тех, у кого нет пропуска

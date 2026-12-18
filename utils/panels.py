@@ -7,8 +7,9 @@ from html import escape
 from aiogram.types import InlineKeyboardMarkup
 
 from config import config
-from database import queries
+from database import access_queries, queries
 from keyboards import admin as kb
+from utils import access
 from utils.replacements.replacements_logic import clean_group, MAX_GROUP_FILTER
 from utils.schedule.schedule_logic import (
     DAY_FULL, DEFAULT_DAY, SHIFTS, format_bells, format_day,
@@ -56,6 +57,9 @@ async def menu_view(notice: str = "") -> Panel:
     week = f"сейчас {WEEK_LABEL[parity]}" if parity else "не указана"
     shift = f"по умолчанию {settings.lessons_shift} смена" if settings.lessons_shift else "по умолчанию не показывается"
     repl_group = await queries.get_replacements_group()
+    access_state = await access.get_state(force=True)
+    access_line = (f"🎟 Доступ по пропускам: включён, пропусков — {len(access_state.passes)}"
+                   if access_state.enabled else "🎟 Доступ по пропускам: выключен (бот для всех)")
     text = (
         f"<tg-emoji emoji-id='{config.icons['panel']}'>🧰</tg-emoji> <b>Редактор расписания</b>\n\n"
         f"<tg-emoji emoji-id='{config.icons['bells']}'>🔔</tg-emoji> Звонки (обычные дни): смена 1 — {len(common.get(1, {}))} зв., смена 2 — {len(common.get(2, {}))} зв."
@@ -63,7 +67,8 @@ async def menu_view(notice: str = "") -> Panel:
         f"<tg-emoji emoji-id='{config.icons['lessons']}'>📚</tg-emoji> Занятия: {count_lessons(lessons)} пар в неделю\n"
         f"<tg-emoji emoji-id='{config.icons['calendar']}'>📆</tg-emoji> Неделя: {week}\n"
         f"<tg-emoji emoji-id='{config.icons['time']}'>⏳</tg-emoji> Время пар: {shift}\n"
-        f"<tg-emoji emoji-id='{config.icons['replacements']}'>🔄</tg-emoji> Замены в группе: {escape(repl_group) if repl_group else 'выключены'}"
+        f"<tg-emoji emoji-id='{config.icons['replacements']}'>🔄</tg-emoji> Замены в группе: {escape(repl_group) if repl_group else 'выключены'}\n"
+        + access_line
     )
     return with_notice(text, notice), kb.menu_kb()
 
@@ -221,3 +226,90 @@ def parse_group(raw: str) -> tuple[str | None, str]:
     if len(" ".join(raw.split())) > MAX_GROUP_FILTER:
         return None, f"Слишком длинное название (до {MAX_GROUP_FILTER} символов)."
     return group, ""
+
+
+# --- Доступ по пропускам ---
+def _ordered_members(members: list, flt: str) -> list:
+    """Сначала без пропуска (их и надо разбирать), внутри - по недавней активности."""
+    if flt == "n":
+        members = [m for m in members if not m.has_pass]
+    elif flt == "p":
+        members = [m for m in members if m.has_pass]
+    return sorted(members, key=lambda m: (m.has_pass, -m.last_seen, m.user_id))
+
+
+async def access_view(notice: str = "") -> Panel:
+    state = await access.get_state(force=True)
+    members = await access_queries.list_members(config.admin_ids)
+    status = ("🟢 <b>включён</b> — бот работает только для тех, у кого есть пропуск"
+              if state.enabled else "🔴 <b>выключен</b> — бот работает для всех")
+    text = (
+        "🎟 <b>Доступ по пропускам</b>\n\n"
+        f"Режим: {status}.\n"
+        f"Пропусков выдано: <b>{sum(1 for m in members if m.has_pass)}</b>, "
+        f"людей в базе: <b>{sum(1 for m in members if m.known)}</b>. "
+        "Админы из ADMIN_IDS проходят всегда.\n\n"
+        f"Текст для тех, у кого нет пропуска{'' if state.custom_message else ' (по умолчанию)'}:\n"
+        f"<blockquote>{state.message_html}</blockquote>\n"
+        "Его человек видит только сам — эфемерным сообщением в группе (Bot API 10.2+), "
+        "если Telegram его не примет — обычным ответом, который удалится через минуту. "
+        "Без пропуска не работают команды, кнопки, ИИ и реакции.\n\n"
+        + ("👻 Ответы на команды (/today, /week, /bells, /replacements, /help) приходят призрачно "
+           "<b>каждому, у кого есть пропуск</b> (и админам) — остальные в группе их не видят. "
+           "У таких ответов нет кнопок: неделя переключается командой /week заново."
+           if state.ghost else
+           "👻 Призрачные ответы выключены: ответы на команды видны всем в группе (пока режим включён).")
+    )
+    if state.enabled and not any(m.has_pass for m in members):
+        text += f"\n\n<tg-emoji emoji-id='{config.icons['warning']}'>⚠️</tg-emoji> Пока ни у кого нет пропуска — бот молчит для всех, кроме админов."
+    if config.group_chat_id is None:
+        text += f"\n\n<tg-emoji emoji-id='{config.icons['warning']}'>⚠️</tg-emoji> В .env не задан GROUP_CHAT_ID — режим ни на что не влияет."
+    return with_notice(text, notice), kb.access_kb(state.enabled, state.custom_message, state.ghost)
+
+
+async def members_view(page: int = 0, flt: str = "a", notice: str = "") -> Panel:
+    if flt not in ("a", "n", "p"):
+        flt = "a"
+    members = await access_queries.list_members(config.admin_ids)
+    counts = {"a": len(members), "n": sum(1 for m in members if not m.has_pass),
+              "p": sum(1 for m in members if m.has_pass)}
+    shown = _ordered_members(members, flt)
+    size = kb.MEMBERS_PAGE_SIZE
+    pages = max(1, -(-len(shown) // size))
+    page = min(max(page, 0), pages - 1)
+    text = (
+        "👥 <b>Участники</b>\n\n"
+        "Нажмите на человека — пропуск выдаётся или забирается. ✅ — пропуск есть, ⛔ — нет. "
+        "Сверху те, у кого его нет, недавно писавшие — первыми."
+    )
+    if not members:
+        text += ("\n\nВ базе пока никого: люди появятся здесь, как только напишут в группу. "
+                 "Выдать пропуск тому, кого нет в списке, можно по ID.")
+    elif not shown:
+        text += "\n\nПо этому фильтру никого нет."
+    return with_notice(text, notice), kb.members_kb(shown[page * size:(page + 1) * size], page, pages, flt, counts)
+
+
+def access_ids_prompt(notice: str = "") -> Panel:
+    text = (
+        "➕ <b>Выдать пропуск по ID</b>\n\n"
+        "Отправьте числовой Telegram ID — один или несколько через пробел, запятую или с новой строки. "
+        "Или просто перешлите мне сообщение этого человека (если он не скрывает пересылку).\n\n"
+        "<code>123456789 987654321</code>\n\n"
+        "ID можно узнать, например, у @userinfobot. Забрать пропуск — в списке «Участники»."
+    )
+    if notice:
+        text = f"<tg-emoji emoji-id='{config.icons['warning']}'>⚠️</tg-emoji> {notice}\n\n{text}"
+    return text, kb.access_prompt_kb()
+
+
+def access_text_prompt(current_html: str, notice: str = "") -> Panel:
+    text = (
+        f"<tg-emoji emoji-id='{config.icons['edit']}'>✏️</tg-emoji> <b>Текст для тех, у кого нет пропуска</b>\n\n"
+        "Отправьте новый текст одним сообщением. Можно оформлять жирным, ссылками и т.п. — разметка сохранится. "
+        f"Не длиннее {access.MAX_MESSAGE_HTML} знаков.\n\n"
+        f"Сейчас:\n<blockquote>{current_html}</blockquote>"
+    )
+    if notice:
+        text = f"<tg-emoji emoji-id='{config.icons['warning']}'>⚠️</tg-emoji> {notice}\n\n{text}"
+    return text, kb.access_prompt_kb()

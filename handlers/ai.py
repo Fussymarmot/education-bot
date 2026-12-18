@@ -41,7 +41,7 @@ def _author(message: Message) -> str:
     return " ".join(name.split())[:32] or "?"
 
 
-def _is_direct(message: Message, text: str, bot_id: int, username: str | None) -> bool:
+def is_direct(message: Message, text: str, bot_id: int, username: str | None) -> bool:
     """Обратились к боту: по имени, по @username или ответом на его сообщение."""
     if _name_re.search(text):
         return True
@@ -49,6 +49,9 @@ def _is_direct(message: Message, text: str, bot_id: int, username: str | None) -
         return True
     reply = message.reply_to_message
     return bool(reply and reply.from_user and reply.from_user.id == bot_id)
+
+
+_is_direct = is_direct  # прежнее имя
 
 
 async def _respond(message: Message, bot_id: int, decision: Decision) -> None:
@@ -89,7 +92,7 @@ async def ai_listener(message: Message, bot: Bot) -> None:
         raise SkipHandler
     me = await bot.me()
     chat_id = message.chat.id
-    direct = _is_direct(message, text, me.id, me.username)
+    direct = is_direct(message, text, me.id, me.username)
 
     await add_message(chat_id, user.id, "user", _author(message), text,
                       keep=config.ai_history_limit, ttl_hours=config.ai_history_ttl_hours)

@@ -64,3 +64,31 @@ class AiMessage(Base):
     author: Mapped[str] = mapped_column(String(64), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[float] = mapped_column(Float, nullable=False)
+
+
+class KnownUser(Base):
+    """Все, кто писал в рабочей группе: из них админ выдаёт пропуска кнопками."""
+    __tablename__ = "known_users"
+
+    user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    name: Mapped[str] = mapped_column(String(128), nullable=False, server_default="")
+    username: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    first_seen: Mapped[float] = mapped_column(Float, nullable=False)
+    last_seen: Mapped[float] = mapped_column(Float, nullable=False)
+
+
+class AccessPass(Base):
+    """Пропуск к боту. Отдельно от known_users: пропуск можно выдать по id тому, кого бот ещё не видел."""
+    __tablename__ = "access_passes"
+
+    user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    granted_at: Mapped[float] = mapped_column(Float, nullable=False)
+    granted_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+
+class BotSetting(Base):
+    """Key-value настройки бота с длинными значениями: access_enabled, access_message."""
+    __tablename__ = "bot_settings"
+
+    key: Mapped[str] = mapped_column(String(32), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, nullable=False)

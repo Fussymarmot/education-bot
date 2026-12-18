@@ -51,11 +51,24 @@ def _migrate_lessons_shift(conn) -> None:
                           "UNIQUE (day, shift, number, week)"))
 
 
+def _seed_known_users(conn) -> None:
+    """Люди, уже писавшие в группу (память ИИ), сразу попадают в known_users - им можно выдать пропуск кнопкой."""
+    from sqlalchemy import text
+
+    conn.execute(text(
+        "INSERT INTO known_users (user_id, name, username, first_seen, last_seen) "
+        "SELECT user_id, MAX(author), NULL, MIN(created_at), MAX(created_at) FROM ai_messages "
+        "WHERE role = 'user' AND user_id IS NOT NULL "
+        "AND user_id NOT IN (SELECT user_id FROM known_users) GROUP BY user_id"
+    ))
+
+
 async def init_db() -> None:
     """Create missing tables and upgrade the lessons table of an older database."""
     async with engine.begin() as conn:
         await conn.run_sync(_migrate_lessons_shift)
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_seed_known_users)
 
 
 async def close_db() -> None:

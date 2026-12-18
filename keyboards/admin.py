@@ -3,7 +3,7 @@ from aiogram.types import InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from config import config
-from keyboards.callbacks import EdCb
+from keyboards.callbacks import AccCb, EdCb
 from utils.schedule.schedule_logic import DAY_SHORT, DEFAULT_DAY, UPPER, LOWER
 
 
@@ -13,7 +13,8 @@ def menu_kb() -> InlineKeyboardMarkup:
     b.button(text="Занятия", callback_data=EdCb(action="days"), icon_custom_emoji_id=config.icons["lessons"])
     b.button(text="Верх/низ и смена", callback_data=EdCb(action="settings"), icon_custom_emoji_id=config.icons["settings"])
     b.button(text="Замены в группе", callback_data=EdCb(action="repl"), icon_custom_emoji_id=config.icons["replacements"])
-    return b.adjust(2, 1, 1).as_markup()
+    b.button(text="🎟 Доступ по пропускам", callback_data=AccCb(action="menu"))
+    return b.adjust(2, 1, 1, 1).as_markup()
 
 
 def bells_menu_kb(days_with_own_bells: set[int]) -> InlineKeyboardMarkup:
@@ -115,4 +116,65 @@ def repl_kb(has_group: bool) -> InlineKeyboardMarkup:
 def repl_prompt_kb() -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
     b.button(text="Отмена", callback_data=EdCb(action="repl"), icon_custom_emoji_id=config.icons["cancel"])
+    return b.as_markup()
+
+
+# --- Доступ по пропускам ---
+MEMBERS_PAGE_SIZE = 8
+FILTER_LABELS = (("a", "Все"), ("n", "Без пропуска"), ("p", "С пропуском"))
+
+
+def access_kb(enabled: bool, custom_message: bool, ghost: bool = True) -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    b.button(text="🔴 Выключить режим" if enabled else "🟢 Включить режим",
+             callback_data=AccCb(action="off" if enabled else "on"))
+    b.button(text="👻 Ответы только для пропусков: " + ("да" if ghost else "нет"), callback_data=AccCb(action="ghost"))
+    b.button(text="👥 Участники", callback_data=AccCb(action="list"))
+    b.button(text="➕ Выдать по ID", callback_data=AccCb(action="idadd"))
+    b.button(text="✏️ Текст отказа", callback_data=AccCb(action="msgedit"))
+    if custom_message:
+        b.button(text="↩️ Текст по умолчанию", callback_data=AccCb(action="msgreset"))
+    b.button(text="◀️ Назад", callback_data=EdCb(action="menu"))
+    return b.adjust(1, 1, 2, 1, 1, 1).as_markup() if custom_message else b.adjust(1, 1, 2, 1, 1).as_markup()
+
+
+def _member_label(m, limit: int = 28) -> str:
+    mark = "✅" if m.has_pass else "⛔"
+    if not m.known:
+        return f"{mark} id {m.user_id} (нет в базе)"
+    label = m.name or f"id {m.user_id}"
+    if len(label) > limit:
+        label = label[:limit - 1] + "…"
+    return f"{mark} {label}" + (f" @{m.username}" if m.username else "")
+
+
+def members_kb(members: list, page: int, pages: int, flt: str, counts: dict[str, int]) -> InlineKeyboardMarkup:
+    """members - уже срез текущей страницы."""
+    b = InlineKeyboardBuilder()
+    for m in members:
+        b.button(text=_member_label(m), callback_data=AccCb(action="tg", user_id=m.user_id, page=page, flt=flt))
+    for key, label in FILTER_LABELS:
+        mark = "• " if key == flt else ""
+        b.button(text=f"{mark}{label} ({counts[key]})", callback_data=AccCb(action="list", flt=key))
+    nav = 0
+    if page > 0:
+        b.button(text="◀️", callback_data=AccCb(action="list", page=page - 1, flt=flt))
+        nav += 1
+    if pages > 1:
+        b.button(text=f"{page + 1}/{pages}", callback_data=AccCb(action="list", page=page, flt=flt))
+        nav += 1
+    if page < pages - 1:
+        b.button(text="▶️", callback_data=AccCb(action="list", page=page + 1, flt=flt))
+        nav += 1
+    b.button(text="◀️ Назад", callback_data=AccCb(action="menu"))
+    sizes = [1] * len(members) + [3]
+    if nav:
+        sizes.append(nav)
+    sizes.append(1)
+    return b.adjust(*sizes).as_markup()
+
+
+def access_prompt_kb() -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    b.button(text="Отмена", callback_data=AccCb(action="menu"), icon_custom_emoji_id=config.icons["cancel"])
     return b.as_markup()

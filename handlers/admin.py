@@ -3,18 +3,19 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime
+from html import escape
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message, MessageOriginUser
 
 from config import config
 from database import queries
-from keyboards.callbacks import EdCb
+from keyboards.callbacks import AccCb, EdCb
 from states.admin import Editor
-from utils import panels
+from utils import access, panels
 from utils.schedule.schedule_logic import (
     parse_bells, parse_day, format_day, count_lessons, UPPER, LOWER, SHIFTS, monday_of
 )
@@ -270,3 +271,123 @@ async def repl_clear(callback: CallbackQuery) -> None:
     await queries.set_replacements_group(None)
     await callback.answer("Готово")
     await show(callback, await panels.repl_view())
+
+
+# --- Доступ по пропускам ---
+@router.callback_query(AccCb.filter(F.action == "menu"))
+async def access_menu(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    await callback.answer()
+    await show(callback, await panels.access_view())
+
+
+@router.callback_query(AccCb.filter(F.action.in_({"on", "off"})))
+async def access_switch(callback: CallbackQuery, callback_data: AccCb) -> None:
+    enabled = callback_data.action == "on"
+    await access.set_enabled(enabled)
+    await callback.answer("Режим по пропускам включён" if enabled else "Режим по пропускам выключен")
+    await show(callback, await panels.access_view())
+
+
+@router.callback_query(AccCb.filter(F.action == "ghost"))
+async def access_ghost(callback: CallbackQuery) -> None:
+    now = not (await access.get_state(force=True)).ghost
+    await access.set_ghost(now)
+    await callback.answer("Ответы призрачные" if now else "Ответы в общий чат")
+    await show(callback, await panels.access_view())
+
+
+@router.callback_query(AccCb.filter(F.action == "list"))
+async def access_members(callback: CallbackQuery, callback_data: AccCb, state: FSMContext) -> None:
+    await state.clear()
+    await callback.answer()
+    await show(callback, await panels.members_view(callback_data.page, callback_data.flt))
+
+
+@router.callback_query(AccCb.filter(F.action == "tg"))
+async def access_toggle(callback: CallbackQuery, callback_data: AccCb) -> None:
+    now_has = await access.toggle_pass(callback_data.user_id, callback.from_user.id)
+    await callback.answer("Пропуск выдан" if now_has else "Пропуск отозван")
+    await show(callback, await panels.members_view(callback_data.page, callback_data.flt))
+
+
+@router.callback_query(AccCb.filter(F.action == "idadd"))
+async def access_ids_ask(callback: CallbackQuery, state: FSMContext) -> None:
+    if not isinstance(callback.message, Message):
+        await callback.answer()
+        return
+    await state.clear()
+    await state.set_state(Editor.access_ids)
+    await state.update_data(panel_chat=callback.message.chat.id, panel_msg=callback.message.message_id)
+    await callback.answer()
+    await show(callback, panels.access_ids_prompt())
+
+
+@router.message(Editor.access_ids, F.forward_origin | (F.text & ~F.text.startswith("/")))
+async def access_ids_input(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    chat_id, panel = data["panel_chat"], data.get("panel_msg")
+    origin = message.forward_origin
+    text = message.text or ""
+    await try_delete(message)
+    error = "Не нашёл ни одного числового ID."
+    if isinstance(origin, MessageOriginUser):
+        ids, bad = [origin.sender_user.id], []
+    elif origin is not None:
+        ids, bad = [], []
+        error = "У этого человека скрыта пересылка — id не видно. Отправьте id числом."
+    else:
+        ids, bad = access.parse_ids(text)
+    if not ids:
+        prompt, markup = panels.access_ids_prompt(notice=panels.errors_text([error]))
+        panel_id = await edit_panel(message.bot, chat_id, panel, prompt, markup)
+        await state.update_data(panel_msg=panel_id)
+        return
+    added = await access.grant(ids, message.from_user.id)
+    await state.clear()
+    notice = f"✅ Пропуск выдан: {added} из {len(ids)}" + (" (остальные уже были)" if added < len(ids) else "") + "."
+    if bad:
+        notice += "\nНе распознано: " + escape(", ".join(bad[:5]))
+    view_text, markup = await panels.access_view(notice)
+    await edit_panel(message.bot, chat_id, panel, view_text, markup)
+
+
+@router.callback_query(AccCb.filter(F.action == "msgedit"))
+async def access_text_ask(callback: CallbackQuery, state: FSMContext) -> None:
+    if not isinstance(callback.message, Message):
+        await callback.answer()
+        return
+    await state.clear()
+    await state.set_state(Editor.access_text)
+    await state.update_data(panel_chat=callback.message.chat.id, panel_msg=callback.message.message_id)
+    await callback.answer()
+    await show(callback, panels.access_text_prompt((await access.get_state(force=True)).message_html))
+
+
+@router.message(Editor.access_text, F.text, ~F.text.startswith("/"))
+async def access_text_input(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    chat_id, panel = data["panel_chat"], data.get("panel_msg")
+    new_html = message.html_text.strip()
+    await try_delete(message)
+    problem = ""
+    if not new_html:
+        problem = "Текст пустой."
+    elif len(new_html) > access.MAX_MESSAGE_HTML:
+        problem = f"Слишком длинно: {len(new_html)} знаков из {access.MAX_MESSAGE_HTML} (с учётом разметки)."
+    if problem:
+        prompt, markup = panels.access_text_prompt((await access.get_state(force=True)).message_html, notice=problem)
+        panel_id = await edit_panel(message.bot, chat_id, panel, prompt, markup)
+        await state.update_data(panel_msg=panel_id)
+        return
+    await access.set_message(new_html)
+    await state.clear()
+    view_text, markup = await panels.access_view("✅ Текст сохранён.")
+    await edit_panel(message.bot, chat_id, panel, view_text, markup)
+
+
+@router.callback_query(AccCb.filter(F.action == "msgreset"))
+async def access_text_reset(callback: CallbackQuery) -> None:
+    await access.set_message(None)
+    await callback.answer("Текст по умолчанию")
+    await show(callback, await panels.access_view())
