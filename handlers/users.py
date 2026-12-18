@@ -12,6 +12,7 @@ from keyboards.callbacks import ReplCb, SchCb
 from keyboards.users import replacements_kb
 from utils.replacements.replacements_service import build as build_replacements
 from utils.schedule.schedule_logic import UPPER, LOWER
+from utils import access
 from utils.common.commands import GROUP_COMMANDS
 from utils.common.filters import InGroup
 from utils.common import ghost
@@ -29,6 +30,13 @@ router.callback_query.filter(InGroup())
 @router.message(Command("help"))
 async def help_command(message: Message) -> None:
     await ghost.deliver_text(message, "\n".join(f"/{name} — {description}" for name, description in GROUP_COMMANDS))
+
+
+@router.message(Command("subscribers"))
+async def subscribers_command(message: Message) -> None:
+    """Публичный список людей с доступом по подписке: обычным сообщением, видят все участники чата."""
+    for chunk in await access.subscribers_messages():
+        await message.answer(chunk, parse_mode="HTML", disable_web_page_preview=True)
 
 
 @router.message(Command("bells"))

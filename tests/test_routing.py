@@ -494,3 +494,28 @@ def test_admin_can_toggle_ghost_replies(gate):
     assert not gate.run(access.get_state(force=True)).ghost
     gate(_callback(ADMIN, ADMIN, AccCb(action="ghost").pack(), "private"))
     assert gate.run(access.get_state(force=True)).ghost
+
+
+def test_subscribers_is_public_list_of_pass_holders(gate):
+    gate.run(access.grant([USER, 555], ADMIN))
+    gate.run(access.set_ghost(True))        # даже при призрачных ответах список - обычное сообщение для всех
+    assert gate(_message(GROUP, USER, "/subscribers", "supergroup")) == ["sendMessage"]
+    sent = gate.session.calls[0][1]
+    assert "ephemeral_message_parameters" not in sent and sent["chat_id"] == GROUP
+    assert "2 чел." in sent["text"] and "1. T" in sent["text"]
+    assert str(ADMIN) not in sent["text"]
+
+
+def test_subscribers_blocked_without_pass(gate):
+    gate(_message(GROUP, USER, "/subscribers", "supergroup"))
+    assert gate.session.calls[-1][1]["text"] == access.DEFAULT_MESSAGE
+
+
+def test_format_subscribers_empty_and_splitting():
+    assert "Пока ни у кого" in access.format_subscribers([], True)[0]
+    assert "выключен" in access.format_subscribers([], False)[0]
+    from database.access_queries import Member
+    many = [Member(i, f"Участник <{i}> " + "я" * 40, None, True, True) for i in range(1, 300)]
+    chunks = access.format_subscribers(many, True)
+    assert len(chunks) > 1 and all(len(c) <= 4096 for c in chunks)
+    assert "&lt;1&gt;" in "".join(chunks) and "<1>" not in "".join(chunks)

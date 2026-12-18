@@ -1,6 +1,7 @@
 """Доступ к боту по пропускам: состояние режима (с кэшем), выдача/отзыв, разбор id, учёт пользователей."""
 from __future__ import annotations
 
+import html
 import logging
 import re
 import time
@@ -132,3 +133,41 @@ def parse_ids(raw: str) -> tuple[list[int], list[str]]:
         else:
             bad.append(token)
     return list(dict.fromkeys(ids)), bad
+
+
+MESSAGE_LIMIT = 3800        # с запасом под лимит Telegram (4096)
+
+
+def _member_label(m) -> str:
+    """Имя для публичного списка. Без @, чтобы список никого не «пинговал»."""
+    if m.name:
+        return html.escape(m.name)
+    if m.username:
+        return html.escape(m.username)
+    return f"id {m.user_id}"
+
+
+def format_subscribers(members: list, enabled: bool) -> list[str]:
+    """Список держателей пропуска -> HTML-сообщения (по лимиту Telegram). Админы в `members` не передаются."""
+    holders = sorted((m for m in members if m.has_pass), key=lambda m: (not m.known, _member_label(m).lower(), m.user_id))
+    note = "" if enabled else \
+        "ℹ️ Сейчас режим подписки выключен — бот доступен всем участникам чата.\n\n"
+    if not holders:
+        return [note + "Пока ни у кого нет подписки."]
+    head = f"{note}<b>Доступ к боту по подписке есть у {len(holders)} чел.:</b>\n"
+    lines = [f"{i}. {_member_label(m)}" for i, m in enumerate(holders, 1)]
+    chunks: list[str] = []
+    current = head
+    for line in lines:
+        if len(current) + len(line) + 1 > MESSAGE_LIMIT:
+            chunks.append(current.rstrip("\n"))
+            current = ""
+        current += line + "\n"
+    chunks.append(current.rstrip("\n"))
+    return chunks
+
+
+async def subscribers_messages() -> list[str]:
+    state = await get_state(force=True)
+    members = await q.list_members(config.admin_ids)
+    return format_subscribers(members, state.enabled)
